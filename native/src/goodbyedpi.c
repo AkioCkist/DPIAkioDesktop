@@ -175,7 +175,8 @@ static struct option long_options[] = {
     {"dns-port",    required_argument, 0,  'g' },
     {"dnsv6-addr",  required_argument, 0,  '!' },
     {"dnsv6-port",  required_argument, 0,  '@' },
-    {"dns-verb",    no_argument,       0,  'v' },
+    {"dnsv6-block", no_argument,       0,  '~' },
+    {"dns-verb",   no_argument,       0,  'v' },
     {"blacklist",   required_argument, 0,  'b' },
     {"allow-no-sni",no_argument,       0,  ']' },
     {"frag-by-sni", no_argument,       0,  '>' },
@@ -609,7 +610,7 @@ int main(int argc, char *argv[]) {
         do_host_removespace = 0, do_additional_space = 0,
         do_http_allports = 0,
         do_host_mixedcase = 0,
-        do_dnsv4_redirect = 0, do_dnsv6_redirect = 0,
+        do_dnsv4_redirect = 0, do_dnsv6_redirect = 0, do_dnsv6_block = 0,
         do_dns_verb = 0, do_tcp_verb = 0, do_blacklist = 0,
         do_allow_no_sni = 0,
         do_fragment_by_sni = 0,
@@ -857,6 +858,16 @@ int main(int argc, char *argv[]) {
                 }
                 dnsv6_port = htons(dnsv6_port);
                 break;
+            case '~': // --dnsv6-block
+                /* Drop outgoing UDPv6 DNS queries so the OS resolver falls back to (redirected) IPv4 DNS.
+                 * Needed when the router advertises an IPv6 DNS server that returns poisoned answers
+                 * and there is no IPv6 internet to redirect it to. */
+                if (!do_dnsv6_block) {
+                    do_dnsv6_block = 1;
+                    add_filter_str(IPPROTO_UDP, 53);
+                    flush_dns_cache();
+                }
+                break;
             case 'v':
                 do_dns_verb = 1;
                 do_tcp_verb = 1;
@@ -990,6 +1001,8 @@ int main(int argc, char *argv[]) {
                 " --dns-port    <value>    redirect UDPv4 DNS requests to the supplied port (53 by default)\n"
                 " --dnsv6-addr  <value>    redirect UDPv6 DNS requests to the supplied IPv6 address (experimental)\n"
                 " --dnsv6-port  <value>    redirect UDPv6 DNS requests to the supplied port (53 by default)\n"
+                " --dnsv6-block            drop outgoing UDPv6 DNS requests (ignored with --dnsv6-addr), so the\n"
+                "                          system resolver falls back to IPv4 DNS\n"
                 " --dns-verb               print verbose DNS redirection messages\n"
                 " --blacklist   <txtfile>  perform circumvention tricks only to host names and subdomains from\n"
                 "                          supplied text file (HTTP Host/TLS SNI).\n"
@@ -1081,7 +1094,7 @@ int main(int argc, char *argv[]) {
            "HTTP AllPorts: %d\n"                    /* 12 */
            "HTTP Persistent Nowait: %d\n"           /* 13 */
            "DNS redirect: %d\n"                     /* 14 */
-           "DNSv6 redirect: %d\n"                   /* 15 */
+           "DNSv6 redirect: %d (block: %d)\n"       /* 15 */
            "Allow missing SNI: %d\n"                /* 16 */
            "Fake requests, TTL: %s (fixed: %hu, auto: %hu-%hu-%hu, min distance: %hu)\n"  /* 17 */
            "Fake requests, wrong checksum: %d\n"    /* 18 */
@@ -1103,7 +1116,7 @@ int main(int argc, char *argv[]) {
            do_http_allports,      /* 12 */
            do_fragment_http_persistent_nowait, /* 13 */
            do_dnsv4_redirect,                  /* 14 */
-           do_dnsv6_redirect,                  /* 15 */
+           do_dnsv6_redirect, do_dnsv6_block && !do_dnsv6_redirect, /* 15 */
            do_allow_no_sni,                    /* 16 */
            do_auto_ttl ? "auto" : (do_fake_packet ? "fixed" : "disabled"),  /* 17 */
                ttl_of_fake_packet, do_auto_ttl ? auto_ttl_1 : 0, do_auto_ttl ? auto_ttl_2 : 0,
@@ -1476,6 +1489,16 @@ int main(int argc, char *argv[]) {
                         }
                     }
                 }
+            }
+
+            /* Else if it is an outgoing UDPv6 DNS query and IPv6 DNS is blocked (not redirected) */
+            else if (do_dnsv6_block && !do_dnsv6_redirect && packet_type == ipv6_udp_data &&
+                     addr.Outbound && ppUdpHdr->DstPort == htons(53) &&
+                     dns_is_dns_packet(packet_data, packet_dataLen, 1))
+            {
+                if (do_dns_verb)
+                    printf("[DNS] Dropped IPv6 DNS query: srcport = %hu\n", ntohs(ppUdpHdr->SrcPort));
+                should_reinject = 0;
             }
 
             /* Else if we got UDP packet with data */

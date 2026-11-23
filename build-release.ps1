@@ -11,9 +11,9 @@ foreach ($f in 'goodbyedpi.exe', 'WinDivert.dll', 'WinDivert64.sys') {
     if (-not (Test-Path "$root\bin\$f")) { throw "Missing bin\$f - run build-goodbyedpi.ps1 first (needs WinDivert in deps\)." }
 }
 
-# Visual Studio 2022 MSBuild ('dotnet publish' lacks the PRI tasks WinUI needs)
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version "[17.0,18.0)" -property installationPath
-if (-not $vs) { throw 'Visual Studio 2022 not found.' }
+# Visual Studio 2022+ MSBuild ('dotnet publish' lacks the PRI tasks WinUI needs)
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version "[17.0,)" -property installationPath
+if (-not $vs) { throw 'Visual Studio 2022 or newer not found.' }
 $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
 
 $publishDir = Join-Path $root 'release'
