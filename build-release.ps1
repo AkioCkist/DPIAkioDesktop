@@ -18,7 +18,12 @@ $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
 
 $publishDir = Join-Path $root 'release'
 $objDir = Join-Path $root 'build\obj-release'
-foreach ($d in $publishDir, $objDir) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
+if (Test-Path $objDir) { Remove-Item -Recurse -Force $objDir }
+# Empty release\ rather than deleting it: a running DPIAkio.exe started from there keeps the folder itself in use.
+if (Test-Path $publishDir) {
+    try { Get-ChildItem $publishDir -Force | Remove-Item -Recurse -Force }
+    catch { throw "Cannot clean release\ ($($_.Exception.Message)). Quit DPIAkio (tray icon -> Thoat) and build again." }
+}
 
 # Separate, always-clean intermediate dir: WinAppSDK's CreateWinRTRegistration target is incremental and would
 # otherwise reuse the dev build's manifest, which lacks the single-file DLL redirection (loadFrom=...).

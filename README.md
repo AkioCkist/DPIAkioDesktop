@@ -6,6 +6,10 @@ WinUI 3 desktop GUI for [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) —
 - DNS redirect with 30+ public resolvers grouped by purpose (ad-blocking, security, family, Asia, Europe…), latency test and fake-answer detection
 - Tray icon (closing the window keeps it running), run at Windows startup without a UAC prompt
 - Survives network switches (Wi-Fi ↔ LAN): flushes stale DNS cache and restarts GoodbyeDPI if it died
+- Each time GoodbyeDPI becomes active with DNS redirect, flushes the Windows DNS cache **and** the browsers' own
+  DNS cache (Chromium-based browsers: Chrome, Edge, Cốc Cốc, Brave…), so ISP-poisoned answers cached earlier
+  (e.g. `127.0.0.1` → `ERR_CONNECTION_REFUSED`) don't need a browser restart. The browser flush briefly adds a
+  `*.dpiakio.invalid` line tagged `#DPIAkio-dns-flush` to the hosts file and removes it ~2 s later
 
 ## Project layout
 

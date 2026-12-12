@@ -641,6 +641,10 @@ int main(int argc, char *argv[]) {
     char *hdr_name_addr = NULL, *hdr_value_addr = NULL;
     unsigned int hdr_value_len;
 
+    /* stdout is a pipe when run from the GUI: the CRT would buffer it in 4 KB blocks, so the GUI would
+     * not see "Filter activated" (its cue to flush DNS caches) until much later. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     // Make sure to search DLLs only in safe path, not in current working dir.
     SetDllDirectory("");
     SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
@@ -1182,6 +1186,10 @@ int main(int argc, char *argv[]) {
         printf("Debug Exit\n");
         exit(EXIT_SUCCESS);
     }
+    /* The flush done while parsing --dns-addr/--dnsv6-* ran before the filter existed: answers
+     * resolved in between came from the (poisoned) ISP resolver. Drop them now that DNS is redirected. */
+    if (do_dnsv4_redirect || do_dnsv6_redirect || do_dnsv6_block)
+        flush_dns_cache();
     printf("Filter activated, GoodbyeDPI is now running!\n");
     signal(SIGINT, sigint_handler);
 

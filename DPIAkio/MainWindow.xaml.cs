@@ -27,6 +27,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherQueueTimer _netTimer;
     private readonly DispatcherQueueTimer _restartTimer;
     private readonly List<DateTime> _restarts = [];
+    private string _lastArgs = "";
 
     public MainWindow(bool startInTray = false)
     {
@@ -42,6 +43,8 @@ public sealed partial class MainWindow : Window
 
         _runner.Output += line => DispatcherQueue.TryEnqueue(() => AppendLog(line));
         _runner.Exited += () => DispatcherQueue.TryEnqueue(OnProcessExited);
+        _runner.Activated += () => DispatcherQueue.TryEnqueue(OnDpiActivated);
+        _ = BrowserDnsCache.CleanupAsync();
 
         // Tray
         _tray = new TrayIcon(iconPath, "DPIAkio");
@@ -60,6 +63,7 @@ public sealed partial class MainWindow : Window
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
             _wantRunning = false;
             _runner.Stop();
+            BrowserDnsCache.CleanupNow();
             _tray.Dispose();
         };
 
@@ -490,8 +494,29 @@ public sealed partial class MainWindow : Window
         UpdateStatus();
     }
 
-    private void QuickFlushDns() =>
-        AppendLog(GoodbyeDpiRunner.FlushDnsCache() ? "[DPIAkio] Đã xóa cache DNS." : "[DPIAkio] Không xóa được cache DNS.");
+    private void QuickFlushDns() => _ = FlushDnsCachesAsync();
+
+    /// <summary>
+    /// Drop DNS answers cached before goodbyedpi was filtering (ISP-poisoned, e.g. 127.0.0.1 =>
+    /// ERR_CONNECTION_REFUSED): the Windows resolver cache and the browsers' own caches.
+    /// </summary>
+    private async Task FlushDnsCachesAsync()
+    {
+        var os = GoodbyeDpiRunner.FlushDnsCache();
+        var browserError = await BrowserDnsCache.FlushAsync();
+        AppendLog("[DPIAkio] "
+            + (os ? "Đã xóa cache DNS của Windows" : "Không xóa được cache DNS của Windows")
+            + (browserError == null
+                ? " và của trình duyệt."
+                : $"; không xóa được cache DNS của trình duyệt ({browserError}). Nếu web báo lỗi kết nối, hãy mở lại trình duyệt."));
+    }
+
+    private void OnDpiActivated()
+    {
+        // Only DNS redirection changes which answers are correct; plain DPI modes need no flush.
+        if (_exiting || !_runner.IsRunning || !_lastArgs.Contains("--dns", StringComparison.Ordinal)) return;
+        _ = FlushDnsCachesAsync();
+    }
 
     /// <summary>Apply changed options immediately: restart goodbyedpi when it is running.</summary>
     private void RestartIfRunning()
@@ -521,6 +546,7 @@ public sealed partial class MainWindow : Window
         if (killed > 0) AppendLog($"[DPIAkio] Đã tắt {killed} tiến trình goodbyedpi.exe cũ.");
 
         var args = _settings.BuildArguments();
+        _lastArgs = args;
         AppendLog($"[DPIAkio] Chạy: goodbyedpi.exe {args}");
         try
         {

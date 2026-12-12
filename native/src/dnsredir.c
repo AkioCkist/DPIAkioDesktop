@@ -141,26 +141,31 @@ static int add_udp_conntrack(const uint32_t srcip[4], const uint16_t srcport,
     if (!(srcip && srcport && dstip && dstport))
         return FALSE;
 
-    udp_connrecord_t *tmp_connrecord = malloc(sizeof(udp_connrecord_t));
-    construct_key(srcip, srcport, tmp_connrecord->key, is_ipv6);
+    char key[UDP_CONNRECORD_KEY_LEN];
+    udp_connrecord_t *tmp_connrecord = NULL;
+    construct_key(srcip, srcport, key, is_ipv6);
 
-    if (!check_get_udp_conntrack_key(tmp_connrecord->key, NULL)) {
-        tmp_connrecord->time = time(NULL);
-
-        if (is_ipv6) {
-            ipv6_copy_addr(tmp_connrecord->dstip, dstip);
-        }
-        else {
-            ipv4_copy_addr(tmp_connrecord->dstip, dstip);
-        }
-        tmp_connrecord->dstport = dstport;
+    /* A record for this source port already exists when the resolver retransmits a query whose
+     * reply was lost, or asks several DNS servers from the same socket. Refresh it instead of
+     * failing: failing made the caller drop the query, so those lookups timed out. The reply is
+     * then attributed to the latest server asked, which the client accepts. */
+    if (!check_get_udp_conntrack_key(key, &tmp_connrecord)) {
+        tmp_connrecord = malloc(sizeof(udp_connrecord_t));
+        if (!tmp_connrecord)
+            return FALSE;
+        memcpy(tmp_connrecord->key, key, UDP_CONNRECORD_KEY_LEN);
         HASH_ADD_STR(conntrack, key, tmp_connrecord);
         debug("Added UDP conntrack\n");
-        return TRUE;
     }
-    debug("Not added UDP conntrack\n");
-    free(tmp_connrecord);
-    return FALSE;
+    tmp_connrecord->time = time(NULL);
+    if (is_ipv6) {
+        ipv6_copy_addr(tmp_connrecord->dstip, dstip);
+    }
+    else {
+        ipv4_copy_addr(tmp_connrecord->dstip, dstip);
+    }
+    tmp_connrecord->dstport = dstport;
+    return TRUE;
 }
 
 static void dns_cleanup() {

@@ -10,6 +10,10 @@ public sealed class GoodbyeDpiRunner : IDisposable
 
     public event Action<string>? Output;
     public event Action? Exited;
+    /// <summary>The WinDivert filter is open: from now on packets (and DNS) go through goodbyedpi.</summary>
+    public event Action? Activated;
+
+    private const string ActivatedLine = "Filter activated";
 
     public static string BinDir => Path.Combine(AppContext.BaseDirectory, "goodbyedpi");
     public static string ExePath => Path.Combine(BinDir, "goodbyedpi.exe");
@@ -39,7 +43,12 @@ public sealed class GoodbyeDpiRunner : IDisposable
         };
 
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        p.OutputDataReceived += (_, e) => { if (e.Data != null) Output?.Invoke(e.Data); };
+        p.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data == null) return;
+            Output?.Invoke(e.Data);
+            if (e.Data.StartsWith(ActivatedLine, StringComparison.Ordinal)) Activated?.Invoke();
+        };
         p.ErrorDataReceived += (_, e) => { if (e.Data != null) Output?.Invoke(e.Data); };
         p.Exited += (_, _) => Exited?.Invoke();
         p.Start();
