@@ -8,6 +8,9 @@
  *    * Does not properly parse DNS request and response, only checks some bytes;
  *
  * But anyway, it works fine for DNS.
+ *
+ * DNS over TCP has its own table (see dns_tcp_handle): a connection is many packets, so its
+ * record lives until the connection has been idle for a while.
  */
 
 #include <windows.h>
@@ -21,6 +24,7 @@
 #define UDP_CONNRECORD_KEY_LEN 19
 
 #define DNS_CLEANUP_INTERVAL_SEC 30
+#define DNS_TCP_IDLE_SEC 120
 
 /* HACK!
  * uthash uses strlen() for HASH_FIND_STR.
@@ -246,4 +250,196 @@ int dns_handle_incoming(const uint32_t srcip[4], const uint16_t srcport,
     }
     debug("____dns_handle_incoming FALSE: srcport = %hu\n", ntohs(srcport));
     return FALSE;
+}
+
+/*
+ * DNS over TCP.
+ *
+ * Resolvers do not only use UDP. Chromium switches to TCP for the rest of the browser session once it
+ * considers its UDP queries too predictable (many lookups in a short time: lots of tabs or extensions
+ * at startup), and anyone retries over TCP after a truncated reply. Those queries used to reach the ISP
+ * resolver untouched and brought back poisoned answers (127.0.0.1) while UDP DNS was fine.
+ */
+static udp_connrecord_t *tcp_conntrack = NULL;
+static time_t tcp_last_cleanup = 0;
+
+static void dns_tcp_cleanup(const time_t now) {
+    udp_connrecord_t *rec, *tmp = NULL;
+
+    if (difftime(now, tcp_last_cleanup) < DNS_CLEANUP_INTERVAL_SEC)
+        return;
+    tcp_last_cleanup = now;
+    HASH_ITER(hh, tcp_conntrack, rec, tmp) {
+        if (difftime(now, rec->time) >= DNS_TCP_IDLE_SEC) {
+            HASH_DEL(tcp_conntrack, rec);
+            free(rec);
+        }
+    }
+}
+
+static int is_link_local6(const uint32_t ip[4]) {
+    const uint8_t *b = (const uint8_t*)ip;
+    return b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
+}
+
+/* Must an IPv6 DNS query from this address be refused?
+ * Yes when IPv6 DNS is blocked, and also when it would be redirected but cannot arrive: a router that
+ * advertises itself (fe80::...) as DNS server is asked from our link-local address, and packets from
+ * such an address are never routed to the Internet. Every lookup would first wait for a timeout. */
+static int must_refuse_v6(const dns_redirect_t *cfg, const uint32_t srcip[4]) {
+    if (cfg->v6)
+        return is_link_local6(srcip) && !is_link_local6(cfg->v6_addr);
+    return cfg->v6_block;
+}
+
+static void swap_ports(uint16_t *a, uint16_t *b) {
+    uint16_t tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+static void swap_ipv6(PWINDIVERT_IPV6HDR ip6) {
+    uint32_t tmp[4];
+    ipv6_copy_addr(tmp, ip6->SrcAddr);
+    ipv6_copy_addr(ip6->SrcAddr, ip6->DstAddr);
+    ipv6_copy_addr(ip6->DstAddr, tmp);
+}
+
+/* Turn an outgoing segment, in place, into the RST its receiver would answer with. */
+static void make_tcp_reset(PWINDIVERT_IPHDR ip, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_TCPHDR tcp,
+                           const UINT data_len, WINDIVERT_ADDRESS *addr, UINT *packet_len)
+{
+    const uint32_t next_seq = ntohl(tcp->SeqNum) + data_len + tcp->Syn + tcp->Fin;
+    const UINT ip_header_len = (UINT)((char*)tcp - (ip ? (char*)ip : (char*)ip6));
+
+    tcp->SeqNum = tcp->Ack ? tcp->AckNum : 0;
+    tcp->AckNum = htonl(next_seq);
+    tcp->Syn = tcp->Fin = tcp->Psh = tcp->Urg = 0;
+    tcp->Rst = tcp->Ack = 1;
+    tcp->Window = 0;
+    tcp->UrgPtr = 0;
+    tcp->HdrLength = sizeof(WINDIVERT_TCPHDR) / 4;
+    swap_ports(&tcp->SrcPort, &tcp->DstPort);
+
+    *packet_len = ip_header_len + sizeof(WINDIVERT_TCPHDR);
+    if (ip) {
+        uint32_t tmp = ip->SrcAddr;
+        ip->SrcAddr = ip->DstAddr;
+        ip->DstAddr = tmp;
+        ip->Length = htons((uint16_t)*packet_len);
+    }
+    else {
+        swap_ipv6(ip6);
+        ip6->Length = htons((uint16_t)(*packet_len - sizeof(WINDIVERT_IPV6HDR)));
+    }
+    addr->Outbound = 0;
+}
+
+enum dns_verdict dns_tcp_handle(const dns_redirect_t *cfg,
+                                PWINDIVERT_IPHDR ip, PWINDIVERT_IPV6HDR ip6,
+                                PWINDIVERT_TCPHDR tcp, UINT data_len,
+                                WINDIVERT_ADDRESS *addr, UINT *packet_len)
+{
+    const uint8_t is_ipv6 = ip == NULL;
+    uint32_t src[4], dst[4];
+    char key[UDP_CONNRECORD_KEY_LEN];
+    udp_connrecord_t *rec = NULL;
+    const time_t now = time(NULL);
+
+    if (is_ipv6) {
+        ipv6_copy_addr(src, ip6->SrcAddr);
+        ipv6_copy_addr(dst, ip6->DstAddr);
+    }
+    else {
+        ipv4_copy_addr(src, &ip->SrcAddr);
+        ipv4_copy_addr(dst, &ip->DstAddr);
+    }
+
+    if (!addr->Outbound) {
+        /* Reply from the server we redirected to: make it look like it came from the original one */
+        if (!(is_ipv6 ? cfg->v6 : cfg->v4) || !tcp_conntrack ||
+            tcp->SrcPort != (is_ipv6 ? cfg->v6_port : cfg->v4_port) ||
+            (is_ipv6 ? memcmp(src, cfg->v6_addr, sizeof(src)) != 0 : src[0] != cfg->v4_addr))
+            return DNS_PASS;
+        construct_key(dst, tcp->DstPort, key, is_ipv6);
+        HASH_FIND_STR(tcp_conntrack, key, rec);
+        if (!rec)
+            return DNS_PASS;
+        rec->time = now;
+        if (is_ipv6)
+            ipv6_copy_addr(ip6->SrcAddr, rec->dstip);
+        else
+            ip->SrcAddr = rec->dstip[0];
+        tcp->SrcPort = rec->dstport;
+        return DNS_SEND;
+    }
+
+    if (tcp->DstPort != htons(53))
+        return DNS_PASS;
+    if (is_ipv6 ? !(cfg->v6 || cfg->v6_block) : !cfg->v4)
+        return DNS_PASS;
+
+    dns_tcp_cleanup(now);
+
+    if (is_ipv6 && must_refuse_v6(cfg, src)) {
+        if (tcp->Rst)
+            return DNS_DROP;
+        make_tcp_reset(ip, ip6, tcp, data_len, addr, packet_len);
+        return DNS_SEND;
+    }
+
+    construct_key(src, tcp->SrcPort, key, is_ipv6);
+    HASH_FIND_STR(tcp_conntrack, key, rec);
+
+    if (tcp->Syn && !tcp->Ack) {
+        if (!rec) {
+            rec = malloc(sizeof(udp_connrecord_t));
+            if (!rec)
+                return DNS_DROP;
+            memcpy(rec->key, key, UDP_CONNRECORD_KEY_LEN);
+            HASH_ADD_STR(tcp_conntrack, key, rec);
+        }
+        ipv6_copy_addr(rec->dstip, dst);
+        rec->dstport = tcp->DstPort;
+    }
+    else if (!rec || memcmp(rec->dstip, dst, sizeof(dst)) != 0) {
+        /* Opened before we were running, so it goes to the ISP resolver: close it, the client reconnects */
+        if (tcp->Rst)
+            return DNS_DROP;
+        make_tcp_reset(ip, ip6, tcp, data_len, addr, packet_len);
+        return DNS_SEND;
+    }
+
+    rec->time = now;
+    if (is_ipv6) {
+        ipv6_copy_addr(ip6->DstAddr, cfg->v6_addr);
+        tcp->DstPort = cfg->v6_port;
+    }
+    else {
+        ip->DstAddr = cfg->v4_addr;
+        tcp->DstPort = cfg->v4_port;
+    }
+    return DNS_SEND;
+}
+
+/* Answer an outgoing IPv6 DNS query with SERVFAIL when it must not or cannot be served, so the resolver
+ * asks its next (IPv4) server right away. Silently dropping it costs a timeout (1 s) per lookup. */
+enum dns_verdict dns_udp6_reject(const dns_redirect_t *cfg,
+                                 PWINDIVERT_IPV6HDR ip6, PWINDIVERT_UDPHDR udp,
+                                 char *data, UINT data_len, WINDIVERT_ADDRESS *addr)
+{
+    uint32_t src[4];
+
+    if (!addr->Outbound || udp->DstPort != htons(53) || !dns_is_dns_packet(data, data_len, 1))
+        return DNS_PASS;
+    ipv6_copy_addr(src, ip6->SrcAddr);
+    if (!must_refuse_v6(cfg, src))
+        return DNS_PASS;
+
+    data[2] = (char)(data[2] | 0x80);   /* QR: this is a response */
+    data[3] = (char)0x82;               /* RA, RCODE = 2 (SERVFAIL) */
+    swap_ports(&udp->SrcPort, &udp->DstPort);
+    swap_ipv6(ip6);
+    addr->Outbound = 0;
+    return DNS_SEND;
 }

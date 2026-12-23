@@ -4,6 +4,10 @@ WinUI 3 desktop GUI for [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) —
 
 - On/off button, GoodbyeDPI modes `-1` … `-9`, extra arguments
 - DNS redirect with 30+ public resolvers grouped by purpose (ad-blocking, security, family, Asia, Europe…), latency test and fake-answer detection
+- Redirects DNS over UDP **and TCP**. Chromium browsers switch to TCP for the rest of the session after a burst of
+  lookups (many tabs/extensions at startup); left alone, those queries got the ISP's poisoned answers
+- IPv6 DNS queries that are blocked, or cannot reach the redirect target (router advertising an `fe80::` DNS server),
+  are refused immediately so resolvers move on to IPv4 instead of waiting for a timeout
 - Tray icon (closing the window keeps it running), run at Windows startup without a UAC prompt
 - Survives network switches (Wi-Fi ↔ LAN): flushes stale DNS cache and restarts GoodbyeDPI if it died
 - Each time GoodbyeDPI becomes active with DNS redirect, flushes the Windows DNS cache **and** the browsers' own

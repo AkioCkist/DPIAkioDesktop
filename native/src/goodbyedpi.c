@@ -221,6 +221,27 @@ static void add_filter_str(int proto, int port) {
     free(current_filter);
 }
 
+/* DNS over TCP: queries to any server, and replies from the server we redirect to.
+ * Without MAXPAYLOADSIZE_TEMPLATE: every packet of a redirected connection must be rewritten. */
+static void add_dns_tcp_filter_str(int family, const void *redirect_addr, uint16_t redirect_port) {
+    const char *ip = (family == AF_INET6 ? "ipv6" : "ip");
+    char redirect_str[INET6_ADDRSTRLEN] = {0};
+    char reply[128] = {0};
+    size_t new_filter_size = strlen(filter_string) + 384;
+    char *new_filter = malloc(new_filter_size);
+
+    if (redirect_addr) {
+        inet_ntop(family, redirect_addr, redirect_str, sizeof(redirect_str));
+        snprintf(reply, sizeof(reply), " or (inbound and %s.SrcAddr == %s and tcp.SrcPort == %hu)",
+                 ip, redirect_str, ntohs(redirect_port));
+    }
+    snprintf(new_filter, new_filter_size,
+             "%s or (tcp and !impostor and !loopback and ((outbound and %s and tcp.DstPort == 53)%s))",
+             filter_string, ip, reply);
+    free(filter_string);
+    filter_string = new_filter;
+}
+
 static void add_ip_id_str(int id) {
     char *newstr;
     const char *ipid = " or ip.Id == %d";
@@ -600,6 +621,8 @@ int main(int argc, char *argv[]) {
     PWINDIVERT_TCPHDR ppTcpHdr;
     PWINDIVERT_UDPHDR ppUdpHdr;
     conntrack_info_t dns_conn_info;
+    dns_redirect_t dns_redirect = {0};
+    enum dns_verdict dns_verdict;
     tcp_conntrack_info_t tcp_conn_info;
 
     int do_passivedpi = 0, do_block_quic = 0,
@@ -863,7 +886,7 @@ int main(int argc, char *argv[]) {
                 dnsv6_port = htons(dnsv6_port);
                 break;
             case '~': // --dnsv6-block
-                /* Drop outgoing UDPv6 DNS queries so the OS resolver falls back to (redirected) IPv4 DNS.
+                /* Refuse outgoing IPv6 DNS queries so resolvers fall back to (redirected) IPv4 DNS.
                  * Needed when the router advertises an IPv6 DNS server that returns poisoned answers
                  * and there is no IPv6 internet to redirect it to. */
                 if (!do_dnsv6_block) {
@@ -1001,12 +1024,12 @@ int main(int argc, char *argv[]) {
                 " -w          try to find and parse HTTP traffic on all processed ports (not only on port 80)\n"
                 " --port        <value>    additional TCP port to perform fragmentation on (and HTTP tricks with -w)\n"
                 " --ip-id       <value>    handle additional IP ID (decimal, drop redirects and TCP RSTs with this ID).\n"
-                " --dns-addr    <value>    redirect UDPv4 DNS requests to the supplied IPv4 address (experimental)\n"
-                " --dns-port    <value>    redirect UDPv4 DNS requests to the supplied port (53 by default)\n"
-                " --dnsv6-addr  <value>    redirect UDPv6 DNS requests to the supplied IPv6 address (experimental)\n"
-                " --dnsv6-port  <value>    redirect UDPv6 DNS requests to the supplied port (53 by default)\n"
-                " --dnsv6-block            drop outgoing UDPv6 DNS requests (ignored with --dnsv6-addr), so the\n"
-                "                          system resolver falls back to IPv4 DNS\n"
+                " --dns-addr    <value>    redirect IPv4 DNS requests (UDP and TCP) to the supplied IPv4 address (experimental)\n"
+                " --dns-port    <value>    redirect IPv4 DNS requests to the supplied port (53 by default)\n"
+                " --dnsv6-addr  <value>    redirect IPv6 DNS requests (UDP and TCP) to the supplied IPv6 address (experimental)\n"
+                " --dnsv6-port  <value>    redirect IPv6 DNS requests to the supplied port (53 by default)\n"
+                " --dnsv6-block            refuse IPv6 DNS requests (ignored with --dnsv6-addr), so\n"
+                "                          resolvers fall back to IPv4 DNS\n"
                 " --dns-verb               print verbose DNS redirection messages\n"
                 " --blacklist   <txtfile>  perform circumvention tricks only to host names and subdomains from\n"
                 "                          supplied text file (HTTP Host/TLS SNI).\n"
@@ -1144,6 +1167,18 @@ int main(int argc, char *argv[]) {
         die();
     }
 
+    dns_redirect.v4 = do_dnsv4_redirect;
+    dns_redirect.v6 = do_dnsv6_redirect;
+    dns_redirect.v6_block = do_dnsv6_block;
+    dns_redirect.v4_addr = dnsv4_addr;
+    dns_redirect.v4_port = dnsv4_port;
+    ipv6_copy_addr(dns_redirect.v6_addr, (uint32_t*)dnsv6_addr.s6_addr);
+    dns_redirect.v6_port = dnsv6_port;
+    if (do_dnsv4_redirect)
+        add_dns_tcp_filter_str(AF_INET, &dnsv4_addr, dnsv4_port);
+    if (do_dnsv6_redirect || do_dnsv6_block)
+        add_dns_tcp_filter_str(AF_INET6, do_dnsv6_redirect ? &dnsv6_addr : NULL, dnsv6_port);
+
     if (max_payload_size)
         add_maxpayloadsize_str(max_payload_size);
     finalize_filter_strings();
@@ -1241,6 +1276,28 @@ int main(int argc, char *argv[]) {
             }
 
             debug("packet_type: %d, packet_v4: %d, packet_v6: %d\n", packet_type, packet_v4, packet_v6);
+
+            /* DNS packets which are fully handled here: DNS over TCP and refused IPv6 queries */
+            dns_verdict = DNS_PASS;
+            if (ppTcpHdr && (packet_v4 || packet_v6))
+                dns_verdict = dns_tcp_handle(&dns_redirect, ppIpHdr, ppIpV6Hdr, ppTcpHdr,
+                                             packet_dataLen, &addr, &packetLen);
+            else if (packet_type == ipv6_udp_data)
+                dns_verdict = dns_udp6_reject(&dns_redirect, ppIpV6Hdr, ppUdpHdr,
+                                              packet_data, packet_dataLen, &addr);
+            if (dns_verdict != DNS_PASS) {
+                if (do_dns_verb)
+                    printf("[DNS] %s: srcport = %hu, dstport = %hu%s\n",
+                           ppTcpHdr ? "TCP" : "Refused IPv6 query",
+                           ntohs(ppTcpHdr ? ppTcpHdr->SrcPort : ppUdpHdr->SrcPort),
+                           ntohs(ppTcpHdr ? ppTcpHdr->DstPort : ppUdpHdr->DstPort),
+                           dns_verdict == DNS_DROP ? " (dropped)" : "");
+                if (dns_verdict == DNS_SEND) {
+                    WinDivertHelperCalcChecksums(packet, packetLen, &addr, (UINT64)0LL);
+                    WinDivertSend(w_filter, packet, packetLen, NULL, &addr);
+                }
+                continue;
+            }
 
             if (packet_type == ipv4_tcp_data || packet_type == ipv6_tcp_data) {
                 //printf("Got parsed packet, len=%d!\n", packet_dataLen);
@@ -1497,16 +1554,6 @@ int main(int argc, char *argv[]) {
                         }
                     }
                 }
-            }
-
-            /* Else if it is an outgoing UDPv6 DNS query and IPv6 DNS is blocked (not redirected) */
-            else if (do_dnsv6_block && !do_dnsv6_redirect && packet_type == ipv6_udp_data &&
-                     addr.Outbound && ppUdpHdr->DstPort == htons(53) &&
-                     dns_is_dns_packet(packet_data, packet_dataLen, 1))
-            {
-                if (do_dns_verb)
-                    printf("[DNS] Dropped IPv6 DNS query: srcport = %hu\n", ntohs(ppUdpHdr->SrcPort));
-                should_reinject = 0;
             }
 
             /* Else if we got UDP packet with data */

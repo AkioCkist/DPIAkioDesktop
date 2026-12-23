@@ -65,7 +65,7 @@ public sealed class AppSettings
         {
             // Routers often advertise an IPv6 DNS server (even with no IPv6 internet) that returns poisoned
             // answers (e.g. 127.0.0.1). Unredirected, Windows uses it and bypasses the IPv4 redirect above,
-            // so drop IPv6 DNS queries and let the resolver fall back to IPv4.
+            // so refuse IPv6 DNS queries and let the resolver fall back to IPv4.
             args.Add("--dnsv6-block");
         }
         if (UseBlacklist && !string.IsNullOrWhiteSpace(BlacklistPath))

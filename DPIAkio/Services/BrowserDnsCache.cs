@@ -33,29 +33,52 @@ public static class BrowserDnsCache
     public static async Task<string?> FlushAsync()
     {
         await Gate.WaitAsync();
-        string? error = null;
         try
         {
             var line = $"0.0.0.0 flush-{Guid.NewGuid():N}.dpiakio.invalid {Tag}";
-            await Task.Run(() => Append(line));
+            var error = await TryAsync(() => Append(line));
+            if (error != null) return error;
             await Task.Delay(Hold);
+            // The browsers have already flushed; an entry we cannot remove yet is harmless, so just keep trying.
+            if (await TryAsync(RemoveEntries) != null) _ = RemoveLaterAsync();
+            return null;
         }
-        catch (Exception ex) { error = ex.Message; }
-        finally
+        finally { Gate.Release(); }
+    }
+
+    /// <summary>
+    /// Other programs (antivirus, Docker, the DNS client…) open the hosts file as soon as it changes and may
+    /// deny us access for a moment, so one failed attempt means nothing. Returns null on success.
+    /// </summary>
+    private static async Task<string?> TryAsync(Action action)
+    {
+        for (int attempt = 1; ; attempt++)
         {
-            try { await Task.Run(RemoveEntries); }
-            catch (Exception ex) { error ??= ex.Message; }
-            Gate.Release();
+            try { await Task.Run(action); return null; }
+            catch (Exception ex) when (attempt < 5 && ex is (IOException or UnauthorizedAccessException))
+            {
+                await Task.Delay(200 * attempt);
+            }
+            catch (Exception ex) { return ex.Message; }
         }
-        return error;
+    }
+
+    private static async Task RemoveLaterAsync()
+    {
+        foreach (var seconds in (int[])[5, 15, 30, 60, 120, 300])
+        {
+            await Task.Delay(TimeSpan.FromSeconds(seconds));
+            await Gate.WaitAsync();
+            try { if (await TryAsync(RemoveEntries) == null) return; }
+            finally { Gate.Release(); }
+        }
     }
 
     /// <summary>Remove entries left behind if the app was killed in the middle of <see cref="FlushAsync"/>.</summary>
     public static async Task CleanupAsync()
     {
         await Gate.WaitAsync();
-        try { await Task.Run(RemoveEntries); }
-        catch { }
+        try { await TryAsync(RemoveEntries); }
         finally { Gate.Release(); }
     }
 
@@ -85,11 +108,18 @@ public static class BrowserDnsCache
     private static void RemoveEntries()
     {
         if (!File.Exists(HostsPath)) return;
-        var text = Bytes.GetString(File.ReadAllBytes(HostsPath));
+        // Read with full sharing (File.ReadAllBytes fails while anyone has the file open for writing)
+        string text;
+        using (var rs = new FileStream(HostsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var ms = new MemoryStream())
+        {
+            rs.CopyTo(ms);
+            text = Bytes.GetString(ms.ToArray());
+        }
         if (!text.Contains(Tag, StringComparison.Ordinal)) return;
 
         var cleaned = Bytes.GetBytes(OurLines.Replace(text, ""));
-        using var fs = new FileStream(HostsPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        using var fs = new FileStream(HostsPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
         fs.Write(cleaned);
         fs.SetLength(cleaned.Length);
     }
